@@ -1,0 +1,6 @@
+{
+  "name": "موقع الدكتور عبدالرحمن موسى كودي",
+  "description": "منصة معرفية أكاديمية رسمية متكاملة للدكتور عبدالرحمن موسى كودي - متخصص في مقارنة الأديان وبحوث الحوار والاعتقاد.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
