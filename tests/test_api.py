@@ -166,3 +166,39 @@ def test_seo_and_contact_validation(client: TestClient) -> None:
     sitemap = client.get("/sitemap.xml")
     assert sitemap.status_code == 200
     assert "<urlset" in sitemap.text
+
+
+def test_vercel_python_packaging_and_pg8000_adapter() -> None:
+    root = Path(__file__).resolve().parent.parent
+    py_ver = (root / ".python-version").read_text(encoding="utf-8").strip()
+    assert py_ver == "3.12"
+
+    reqs = (root / "requirements.txt").read_text(encoding="utf-8").lower()
+    assert "uvicorn[standard]" not in reqs
+    assert "uvloop" not in reqs
+    assert "psycopg" not in reqs
+    assert "pytest" not in reqs
+    assert "pg8000" in reqs
+
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert '>=3.11,<3.13' in pyproject
+
+    from api.storage import _PgDictCursor
+
+    class _FakeRawCursor:
+        description = [("id",), ("title_ar",)]
+
+        def execute(self, sql: str, params: tuple) -> None:
+            self.sql = sql
+            self.params = params
+
+        def fetchone(self):
+            return ("1", "test")
+
+        def fetchall(self):
+            return [("1", "test")]
+
+    wrapped = _PgDictCursor(_FakeRawCursor()).execute("SELECT * FROM x WHERE id = %s", ["1"])
+    assert wrapped.fetchone() == {"id": "1", "title_ar": "test"}
+    assert wrapped.fetchall() == [{"id": "1", "title_ar": "test"}]
+

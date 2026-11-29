@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from contextlib import contextmanager
@@ -12,9 +14,14 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 try:
+    import pg8000.dbapi as pg8000_dbapi
+except ImportError:  # pragma: no cover - optional when using SQLite locally
+    pg8000_dbapi = None
+
+try:
     import psycopg
     from psycopg.rows import dict_row
-except ImportError:  # pragma: no cover - optional when using SQLite locally
+except ImportError:  # pragma: no cover - optional alternative PostgreSQL driver
     psycopg = None
     dict_row = None
 
@@ -93,12 +100,63 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+class _PgDictCursor:
+    """Wrap pg8000 DB-API cursor so fetchone/fetchall return dict objects like sqlite3.Row / psycopg dict_row."""
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> "_PgDictCursor":
+        self._cursor.execute(sql, tuple(params))
+        return self
+
+    def fetchone(self) -> Optional[Dict[str, Any]]:
+        row = self._cursor.fetchone()
+        if row is None or not self._cursor.description:
+            return None
+        cols = [col[0] for col in self._cursor.description]
+        return dict(zip(cols, row))
+
+    def fetchall(self) -> List[Dict[str, Any]]:
+        rows = self._cursor.fetchall()
+        if not rows or not self._cursor.description:
+            return []
+        cols = [col[0] for col in self._cursor.description]
+        return [dict(zip(cols, r)) for r in rows]
+
+
+def _connect_pg8000(database_url: str) -> Any:
+    assert pg8000_dbapi is not None
+    normalized = database_url.replace("postgres://", "postgresql://", 1)
+    parsed = urllib.parse.urlparse(normalized)
+    qs = urllib.parse.parse_qs(parsed.query)
+    sslmode = (qs.get("sslmode", [""])[0] or "").lower()
+    host = parsed.hostname or "localhost"
+    use_ssl = sslmode in {"require", "verify-ca", "verify-full"} or host not in {"localhost", "127.0.0.1", "::1"}
+    ssl_ctx = ssl.create_default_context() if (use_ssl and sslmode != "disable") else None
+    return pg8000_dbapi.connect(
+        user=urllib.parse.unquote(parsed.username or "postgres"),
+        password=urllib.parse.unquote(parsed.password or ""),
+        host=host,
+        port=parsed.port or 5432,
+        database=parsed.path.lstrip("/") or "postgres",
+        ssl_context=ssl_ctx,
+        timeout=15,
+    )
+
+
 class StorageRepository:
     """Unified persistence repository supporting PostgreSQL (production/Vercel) and SQLite (local)."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.use_postgres = bool(settings.database_url and psycopg is not None)
+        self._pg_driver: Optional[str] = None
+        if settings.database_url:
+            if pg8000_dbapi is not None:
+                self._pg_driver = "pg8000"
+            elif psycopg is not None:
+                self._pg_driver = "psycopg"
+        self.use_postgres = bool(self._pg_driver)
         if not self.use_postgres:
             settings.data_dir.mkdir(parents=True, exist_ok=True)
             if not settings.is_vercel:
@@ -114,8 +172,11 @@ class StorageRepository:
     @contextmanager
     def _conn(self) -> Iterator[Any]:
         if self.use_postgres:
-            assert psycopg is not None
-            conn = psycopg.connect(self.settings.database_url, row_factory=dict_row)
+            if self._pg_driver == "pg8000":
+                conn = _connect_pg8000(self.settings.database_url)
+            else:
+                assert psycopg is not None
+                conn = psycopg.connect(self.settings.database_url, row_factory=dict_row)
             try:
                 yield conn
                 conn.commit()
@@ -140,9 +201,11 @@ class StorageRepository:
         return "%s" if self.use_postgres else "?"
 
     def _execute(self, conn: Any, sql: str, params: Sequence[Any] = ()) -> Any:
-        cur = conn.cursor()
-        cur.execute(sql, params)
-        return cur
+        raw_cur = conn.cursor()
+        if self.use_postgres and self._pg_driver == "pg8000":
+            return _PgDictCursor(raw_cur).execute(sql, params)
+        raw_cur.execute(sql, params)
+        return raw_cur
 
     def _init_schema(self) -> None:
         p = self._ph()
