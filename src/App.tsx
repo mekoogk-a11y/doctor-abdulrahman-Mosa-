@@ -68,6 +68,20 @@ export default function App() {
     }
   }, []);
 
+  const fetchHealthOnly = useCallback(async (): Promise<HealthStatus | null> => {
+    try {
+      const healthRes = await fetch('/api/health');
+      if (healthRes.ok) {
+        const parsed = (await healthRes.json()) as HealthStatus;
+        setHealth(parsed);
+        return parsed;
+      }
+    } catch {
+      // Ignore transient probe failure
+    }
+    return null;
+  }, []);
+
   const fetchPlatformState = useCallback(async () => {
     try {
       const [platRes, healthRes, authRes] = await Promise.all([
@@ -95,6 +109,24 @@ export default function App() {
   useEffect(() => {
     fetchPlatformState();
   }, [fetchPlatformState]);
+
+  // If FastAPI was still warming up on initial mount, poll /api/health briefly until resolved
+  useEffect(() => {
+    if (health !== null) return;
+    let cancelled = false;
+    let attempts = 0;
+    const timer = window.setInterval(async () => {
+      attempts += 1;
+      const resolved = await fetchHealthOnly();
+      if (resolved || cancelled || attempts >= 6) {
+        window.clearInterval(timer);
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [health, fetchHealthOnly]);
 
   // Redirect off empty dynamic section if its published count is 0
   useEffect(() => {
@@ -197,7 +229,7 @@ export default function App() {
                 profile={platform.profile}
                 items={platform.items}
                 sectionCounts={platform.sectionCounts}
-                aiConfigured={Boolean(health?.aiConfigured)}
+                health={health}
                 onNavigate={handleNavigate}
                 onOpenItem={setSelectedItem}
               />
@@ -217,7 +249,9 @@ export default function App() {
               />
             )}
 
-            {currentTab === 'assistant' && <AssistantView lang={lang} health={health} />}
+            {currentTab === 'assistant' && (
+              <AssistantView lang={lang} health={health} onRefreshHealth={fetchHealthOnly} />
+            )}
 
             {currentTab === 'contact' && (
               <ContactView

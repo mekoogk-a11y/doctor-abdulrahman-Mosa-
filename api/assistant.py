@@ -130,12 +130,20 @@ class AssistantResponse:
 
 
 class AssistantServiceError(Exception):
-    def __init__(self, status_code: int, code: str, message_ar: str, message_en: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message_ar: str,
+        message_en: str,
+        detail: str = "",
+    ) -> None:
         super().__init__(message_en)
         self.status_code = status_code
         self.code = code
         self.message_ar = message_ar
         self.message_en = message_en
+        self.detail = detail
 
 
 def build_rag_prompt(
@@ -145,9 +153,9 @@ def build_rag_prompt(
     citations: Sequence[RetrievedCitation],
 ) -> str:
     lang_note = (
-        "أجب باللغة العربية الأكاديمية الرصينة."
+        "أجب باللغة العربية الأكاديمية الرصينة بإجابة علمية مركّزة وواضحة وموثقة في فقرات موجزة دون إطالة إلا إذا طلب السائل التفصيل."
         if language == "ar"
-        else "Respond in clear, respectful academic English."
+        else "Respond in clear, respectful, concise academic English in structured paragraphs unless the user asks for extended detail."
     )
 
     if citations:
@@ -230,30 +238,56 @@ def ask_comparative_assistant(
         citations=citations,
     )
 
+    candidate_models: List[str] = [settings.gemini_model]
+    if settings.gemini_model != "gemini-3.1-flash-lite":
+        candidate_models.append("gemini-3.1-flash-lite")
+
     last_exc: Optional[Exception] = None
     reply_text = ""
-    for attempt in range(2):
+    used_model = settings.gemini_model
+
+    for model_idx, model_name in enumerate(candidate_models):
+        used_model = model_name
+        per_model_timeout_ms = 12000 if model_idx == 0 else 22000
+        client = genai.Client(
+            api_key=settings.gemini_api_key,
+            http_options=types.HttpOptions(
+                timeout=per_model_timeout_ms,
+                headers={"User-Agent": "aistudio-build"},
+            ),
+        )
+        if model_name == "gemini-3.1-flash-lite":
+            thinking_cfg = types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+        elif model_name.startswith(("gemini-4-", "gemini-3")):
+            thinking_cfg = types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW)
+        else:
+            thinking_cfg = None
+
+        gen_config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTION,
+            thinking_config=thinking_cfg,
+        )
         try:
-            client = genai.Client(api_key=settings.gemini_api_key)
             response = client.models.generate_content(
-                model=settings.gemini_model,
+                model=model_name,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                ),
+                config=gen_config,
             )
             reply_text = (response.text or "").strip()
             last_exc = None
-            break
         except APIError as exc:
             last_exc = exc
-            if getattr(exc, "code", None) == 503 and attempt == 0:
-                time.sleep(0.8)
-                continue
-            break
         except Exception as exc:
             last_exc = exc
+
+        if last_exc is None and reply_text:
             break
+        # Do not retry fallback on client/auth failures
+        if isinstance(last_exc, APIError):
+            status = getattr(last_exc, "code", None)
+            reason_l = str(getattr(last_exc, "message", "") or "").lower()
+            if status in (401, 403) or (status == 400 and ("api key" in reason_l or "api_key" in reason_l)):
+                break
 
     if last_exc is None:
         if not reply_text:
@@ -267,21 +301,35 @@ def ask_comparative_assistant(
         exc = last_exc
         if isinstance(exc, APIError):
             status = getattr(exc, "code", 502) or 502
-            reason = str(getattr(exc, "message", "") or type(exc).__name__)[:180]
-            logger.warning("Gemini APIError status=%s reason=%s", status, reason)
-            if status in (400, 401, 403):
+            reason = str(getattr(exc, "message", "") or type(exc).__name__)[:220]
+            logger.warning("Gemini APIError status=%s model=%s reason=%s", status, used_model, reason)
+            detail_msg = f"model={used_model}; status={status}; reason={reason}"
+            is_key_err = status in (401, 403) or (
+                status == 400 and ("api key" in reason.lower() or "api_key" in reason.lower())
+            )
+            if is_key_err:
                 raise AssistantServiceError(
                     status_code=502,
                     code="GEMINI_AUTH_ERROR",
                     message_ar="تعذر الاتصال بخدمة Gemini API: يرجى التحقق من صلاحية مفتاح GEMINI_API_KEY في إعدادات الخادم.",
                     message_en=f"Gemini API authentication failed ({status}). Please verify GEMINI_API_KEY in server environment variables.",
+                    detail=detail_msg,
+                ) from exc
+            if status == 400:
+                raise AssistantServiceError(
+                    status_code=502,
+                    code="GEMINI_BAD_REQUEST",
+                    message_ar="تعذر قبول صيغة الطلب في نموذج الذكاء الاصطناعي. يرجى إعادة صياغة السؤال.",
+                    message_en=f"Gemini API rejected the request parameters (400): {reason}",
+                    detail=detail_msg,
                 ) from exc
             if status == 404:
                 raise AssistantServiceError(
                     status_code=502,
                     code="GEMINI_MODEL_NOT_FOUND",
-                    message_ar=f"النموذج المحدد ({settings.gemini_model}) غير متاح حالياً في نقطة اتصال Gemini API. يمكن ضبط GEMINI_MODEL في متغيرات البيئة.",
-                    message_en=f"Configured model ({settings.gemini_model}) returned 404 on Gemini API. Adjust GEMINI_MODEL in environment variables.",
+                    message_ar=f"النموذج المحدد ({used_model}) غير متاح حالياً في نقطة اتصال Gemini API. يمكن ضبط GEMINI_MODEL في متغيرات البيئة.",
+                    message_en=f"Configured model ({used_model}) returned 404 on Gemini API. Adjust GEMINI_MODEL in environment variables.",
+                    detail=detail_msg,
                 ) from exc
             if status == 429:
                 raise AssistantServiceError(
@@ -289,19 +337,43 @@ def ask_comparative_assistant(
                     code="GEMINI_QUOTA_EXHAUSTED",
                     message_ar="تم بلوغ حد الطلبات المتاح لخدمة الذكاء الاصطناعي مؤقتاً. يرجى المحاولة بعد قليل.",
                     message_en="AI service rate quota reached temporarily. Please try again shortly.",
+                    detail=detail_msg,
+                ) from exc
+            if status in (408, 504):
+                raise AssistantServiceError(
+                    status_code=504,
+                    code="GEMINI_TIMEOUT",
+                    message_ar="انتهت مهلة الاتصال بخدمة Gemini API. يرجى إعادة إرسال السؤال.",
+                    message_en="Request to Gemini API timed out. Please resend your question.",
+                    detail=detail_msg,
                 ) from exc
             raise AssistantServiceError(
                 status_code=502,
                 code="GEMINI_UPSTREAM_ERROR",
                 message_ar=f"حدث خطأ أثناء الاتصال بخدمة Gemini API (رمز {status}). يرجى المحاولة لاحقاً.",
                 message_en=f"Upstream Gemini API error occurred (status {status}). Please try again later.",
+                detail=detail_msg,
             ) from exc
+
+        err_name = type(exc).__name__.lower()
+        err_msg = str(exc).lower()
+        if "timeout" in err_name or "timed out" in err_msg or isinstance(exc, TimeoutError):
+            logger.warning("Gemini request timed out: %s", type(exc).__name__)
+            raise AssistantServiceError(
+                status_code=504,
+                code="GEMINI_TIMEOUT",
+                message_ar="انتهت مهلة الانتظار أثناء الاتصال بخدمة Gemini API. يرجى المحاولة مرة أخرى.",
+                message_en="Connection to Gemini API timed out. Please try again.",
+                detail=type(exc).__name__,
+            ) from exc
+
         logger.warning("Unexpected Gemini failure: %s", type(exc).__name__)
         raise AssistantServiceError(
             status_code=502,
             code="GEMINI_CONNECTION_FAILED",
             message_ar="انقطع الاتصال بخدمة الذكاء الاصطناعي مؤقتاً. يرجى المحاولة لاحقاً.",
             message_en="Connection to the AI service failed temporarily. Please try again later.",
+            detail=type(exc).__name__,
         ) from exc
 
     formatted_citations = [
@@ -320,5 +392,5 @@ def ask_comparative_assistant(
         used_library_rag=bool(formatted_citations),
         domain_blocked=False,
         latency_ms=int((time.monotonic() - started) * 1000),
-        model=settings.gemini_model,
+        model=used_model,
     )

@@ -178,6 +178,21 @@ def create_app() -> FastAPI:
             "requiresDatabaseWarning": bool(cfg.is_vercel and not repo.use_postgres),
         }
 
+    @app.get("/api/ai/status")
+    def ai_status(
+        cfg: Settings = Depends(get_settings),
+        repo: StorageRepository = Depends(get_repo),
+    ) -> Dict[str, Any]:
+        ai_configured = bool(cfg.gemini_api_key)
+        ps = repo.get_profile_and_settings()
+        return {
+            "aiConfigured": ai_configured,
+            "aiStatus": "ready" if ai_configured else "missing_api_key",
+            "aiProvider": "google-genai",
+            "model": cfg.gemini_model,
+            "assistantEnabled": bool(ps["settings"].get("assistantEnabled", True)),
+        }
+
     @app.get("/api/info")
     def info(
         cfg: Settings = Depends(get_settings),
@@ -328,6 +343,7 @@ def create_app() -> FastAPI:
                     "error": exc.code,
                     "messageAr": exc.message_ar,
                     "messageEn": exc.message_en,
+                    "detail": exc.detail,
                 },
             )
 
@@ -356,6 +372,7 @@ def create_app() -> FastAPI:
             "usedLibraryRag": result.used_library_rag,
             "domainBlocked": result.domain_blocked,
             "model": result.model,
+            "latencyMs": result.latency_ms,
         }
 
     @app.get("/api/chat/{session_id}")

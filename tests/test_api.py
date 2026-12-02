@@ -123,6 +123,76 @@ def test_ai_assistant_domain_guardrails_and_missing_key_honesty(client: TestClie
     assert in_domain.status_code == 503
     assert in_domain.json()["error"] == "GEMINI_NOT_CONFIGURED"
 
+    # AI status endpoint mirrors missing key honestly
+    ai_st = client.get("/api/ai/status")
+    assert ai_st.status_code == 200
+    assert ai_st.json()["aiConfigured"] is False
+    assert ai_st.json()["aiStatus"] == "missing_api_key"
+
+
+def test_ai_assistant_timeout_auth_and_fallback_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from google.genai.errors import APIError
+    import api.assistant as assistant_mod
+
+    monkeypatch.setenv("VERCEL", "0")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key-for-mocked-client")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("ADMIN_PASSCODE", "")
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("SESSION_SECRET", "test-session-secret-key-123456")
+
+    settings = reload_settings()
+    settings.data_dir = tmp_path / "data"
+    settings.uploads_dir = tmp_path / "uploads"
+    settings.sqlite_path = settings.data_dir / "platform.db"
+    app = create_app()
+    test_client = TestClient(app)
+
+    assert test_client.get("/api/ai/status").json()["aiConfigured"] is True
+
+    # 1. Timeout maps cleanly to 504 GEMINI_TIMEOUT
+    class _TimeoutModels:
+        def generate_content(self, **_kwargs):
+            raise TimeoutError("Read timed out")
+
+    class _TimeoutClient:
+        def __init__(self, **_kwargs):
+            self.models = _TimeoutModels()
+
+    monkeypatch.setattr(assistant_mod.genai, "Client", _TimeoutClient)
+    timeout_res = test_client.post(
+        "/api/chat",
+        json={"message": "ما ضوابط مقارنة الأديان؟", "language": "ar"},
+    )
+    assert timeout_res.status_code == 504
+    assert timeout_res.json()["error"] == "GEMINI_TIMEOUT"
+
+    # 2. Primary 503 falls back cleanly to gemini-3.1-flash-lite
+    class _FakeResp:
+        text = "إجابة علمية موثقة من المعرفة العلمية العامة."
+
+    class _FallbackModels:
+        def generate_content(self, **kwargs):
+            if kwargs["model"] == "gemini-4-hydrogen":
+                raise APIError(503, {"error": {"message": "overloaded"}})
+            return _FakeResp()
+
+    class _FallbackClient:
+        def __init__(self, **_kwargs):
+            self.models = _FallbackModels()
+
+    monkeypatch.setattr(assistant_mod.genai, "Client", _FallbackClient)
+    monkeypatch.setattr(assistant_mod.time, "sleep", lambda _s: None)
+    ok_res = test_client.post(
+        "/api/chat",
+        json={"message": "ما منهج القرآن في حوار أهل الكتاب؟", "language": "ar"},
+    )
+    assert ok_res.status_code == 200
+    assert ok_res.json()["model"] == "gemini-3.1-flash-lite"
+    assert "إجابة علمية" in ok_res.json()["reply"]
+
 
 def test_rag_chunking_and_arabic_normalization() -> None:
     pages = [

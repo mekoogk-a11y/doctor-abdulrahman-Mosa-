@@ -15,11 +15,13 @@ import {
 import type {
   ContentItem,
   ContentSection,
+  HealthStatus,
   Language,
   ProfileData,
   Tab,
 } from '../types/platform';
 import { SECTION_META } from '../data/seedData';
+import { resolveAiConnectionDisplay } from '../utils/assistantStatus';
 import { getPopulatedSections } from '../utils/searchAndFilter';
 import { ArchitecturalPattern, BrandMark } from './BrandLogo';
 
@@ -28,7 +30,7 @@ interface HomeViewProps {
   profile: ProfileData;
   items: ContentItem[];
   sectionCounts: Record<ContentSection, number>;
-  aiConfigured: boolean;
+  health: HealthStatus | null;
   onNavigate: (tab: Tab) => void;
   onOpenItem: (item: ContentItem) => void;
 }
@@ -38,12 +40,13 @@ export function HomeView({
   profile,
   items,
   sectionCounts,
-  aiConfigured,
+  health,
   onNavigate,
   onOpenItem,
 }: HomeViewProps) {
   const DirArrow = lang === 'ar' ? ArrowLeft : ArrowRight;
   const activeSections = getPopulatedSections(sectionCounts);
+  const aiDisplay = resolveAiConnectionDisplay(health, lang);
   const hasLibrary = (sectionCounts.library || 0) > 0 || (sectionCounts.research || 0) > 0;
   const hasLectures = (sectionCounts.lectures || 0) > 0;
 
@@ -216,14 +219,8 @@ export function HomeView({
                   <Sparkles className="w-4 h-4" />
                   <span>{lang === 'ar' ? 'الذكاء الاصطناعي التخصصي' : 'Specialized Scholarly AI'}</span>
                 </div>
-                <span className="text-xs text-slate-300">
-                  {aiConfigured
-                    ? lang === 'ar'
-                      ? 'متصل بخدمة Gemini API'
-                      : 'Connected to Gemini API'
-                    : lang === 'ar'
-                      ? 'بانتظار ضبط GEMINI_API_KEY على الخادم'
-                      : 'Awaiting GEMINI_API_KEY on server'}
+                <span className="text-xs text-slate-300" data-testid="home-ai-status">
+                  {aiDisplay.label}
                 </span>
               </div>
 

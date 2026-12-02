@@ -157,6 +157,7 @@ async function proxyToFastApi(req: Request, res: Response) {
       method,
       headers,
       body,
+      signal: AbortSignal.timeout(36000),
     });
 
     res.status(upstream.status);
@@ -170,11 +171,17 @@ async function proxyToFastApi(req: Request, res: Response) {
     const buf = Buffer.from(await upstream.arrayBuffer());
     res.send(buf);
   } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     console.error('FastAPI proxy error:', err);
-    res.status(502).json({
-      error: 'BACKEND_UNAVAILABLE',
-      messageAr: 'تعذر الاتصال بخادم FastAPI الخلفي.',
-      messageEn: 'Unable to reach FastAPI backend.',
+    res.status(isTimeout ? 504 : 502).json({
+      error: isTimeout ? 'GEMINI_TIMEOUT' : 'BACKEND_UNAVAILABLE',
+      messageAr: isTimeout
+        ? 'انتهت مهلة الانتظار أثناء معالجة الطلب على الخادم. يرجى إعادة المحاولة.'
+        : 'تعذر الاتصال بخادم FastAPI الخلفي.',
+      messageEn: isTimeout
+        ? 'Server request timed out while processing your query. Please retry.'
+        : 'Unable to reach FastAPI backend.',
     });
   }
 }

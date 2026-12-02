@@ -1,31 +1,56 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
   CheckCircle2,
   Library,
+  Loader2,
+  RefreshCw,
   Send,
   ShieldCheck,
   Sparkles,
   WifiOff,
 } from 'lucide-react';
 import type { ChatTurn, HealthStatus, Language } from '../types/platform';
+import { resolveAiConnectionDisplay } from '../utils/assistantStatus';
 
 interface AssistantViewProps {
   lang: Language;
   health: HealthStatus | null;
+  onRefreshHealth?: () => Promise<HealthStatus | null>;
 }
 
 const MAX_QUESTION_LEN = 1500;
+const CLIENT_CHAT_TIMEOUT_MS = 42000;
 
-export function AssistantView({ lang, health }: AssistantViewProps) {
+export function AssistantView({ lang, health, onRefreshHealth }: AssistantViewProps) {
   const [sessionId, setSessionId] = useState<string>('');
   const [messages, setMessages] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [checkingHealth, setCheckingHealth] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [lastErrorCode, setLastErrorCode] = useState<string | null>(null);
+  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
+  const [activeModel, setActiveModel] = useState<string>('');
 
-  const aiConnected = Boolean(health?.aiConfigured);
+  useEffect(() => {
+    if ((!health || !health.aiConfigured) && onRefreshHealth) {
+      setCheckingHealth(true);
+      onRefreshHealth().finally(() => setCheckingHealth(false));
+    }
+  }, [health, onRefreshHealth]);
+
+  const statusDisplay = resolveAiConnectionDisplay(health, lang, lastErrorCode);
+  const displayModel = activeModel || health?.model || '';
+
+  const handleManualHealthCheck = async () => {
+    if (!onRefreshHealth || checkingHealth) return;
+    setCheckingHealth(true);
+    setLastErrorCode(null);
+    await onRefreshHealth();
+    setCheckingHealth(false);
+  };
 
   const starterQuestions =
     lang === 'ar'
@@ -40,25 +65,33 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
           'How do scholars distinguish between primary religious text and theological interpretation?',
         ];
 
-  const sendMessage = async (textOverride?: string) => {
+  const sendMessage = async (textOverride?: string, isRetry = false) => {
     const question = (textOverride ?? input).trim();
     if (question.length < 2 || loading) return;
 
     setErrorBanner(null);
+    setLastErrorCode(null);
+    setLastFailedQuestion(null);
     if (!textOverride) setInput('');
 
-    const optimisticUser: ChatTurn = {
-      id: `local-u-${Date.now()}`,
-      role: 'user',
-      content: question,
-    };
-    setMessages((prev) => [...prev, optimisticUser]);
+    if (!isRetry) {
+      const optimisticUser: ChatTurn = {
+        id: `local-u-${Date.now()}`,
+        role: 'user',
+        content: question,
+      };
+      setMessages((prev) => [...prev, optimisticUser]);
+    }
     setLoading(true);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_CHAT_TIMEOUT_MS);
 
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           sessionId: sessionId || undefined,
           message: question,
@@ -68,16 +101,25 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
       const data = await res.json();
 
       if (!res.ok) {
+        const code = typeof data.error === 'string' ? data.error : null;
+        setLastErrorCode(code);
+        if (code === 'GEMINI_NOT_CONFIGURED' && onRefreshHealth) {
+          void onRefreshHealth();
+        }
         const msg =
           (lang === 'ar' ? data.messageAr : data.messageEn) ||
           data.detail ||
           (lang === 'ar' ? 'تعذر الحصول على رد من المساعد العلمي.' : 'Failed to receive assistant response.');
         setErrorBanner(msg);
+        setLastFailedQuestion(question);
         return;
       }
 
       if (data.sessionId) {
         setSessionId(data.sessionId);
+      }
+      if (data.model) {
+        setActiveModel(String(data.model));
       }
 
       const assistantTurn: ChatTurn = {
@@ -89,16 +131,31 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
         domainBlocked: Boolean(data.domainBlocked),
       };
       setMessages((prev) => [...prev, assistantTurn]);
-    } catch {
+    } catch (err) {
+      const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+      setLastErrorCode(isTimeout ? 'GEMINI_TIMEOUT' : 'GEMINI_CONNECTION_FAILED');
       setErrorBanner(
-        lang === 'ar'
-          ? 'انقطع الاتصال بالخادم حالياً. يرجى التحقق من الشبكة والمحاولة مجدداً.'
-          : 'Network connection to the server failed. Please try again.'
+        isTimeout
+          ? lang === 'ar'
+            ? 'انتهت مهلة الانتظار أثناء الاتصال بالخدمة السحابية. يمكنك إعادة إرسال السؤال.'
+            : 'Connection timed out while waiting for the cloud AI response. You can retry now.'
+          : lang === 'ar'
+            ? 'انقطع الاتصال بالخادم حالياً. يرجى التحقق من الشبكة والمحاولة مجدداً.'
+            : 'Network connection to the server failed. Please try again.'
       );
+      setLastFailedQuestion(question);
     } finally {
+      window.clearTimeout(timeoutId);
       setLoading(false);
     }
   };
+
+  const badgeStyles =
+    statusDisplay.state === 'connected'
+      ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+      : statusDisplay.state === 'checking'
+        ? 'bg-slate-800/70 border-slate-500/40 text-slate-200'
+        : 'bg-amber-950/60 border-amber-500/40 text-amber-200';
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-6">
@@ -127,28 +184,36 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
           </div>
 
           {/* Live Connection Indicator */}
-          <div
-            data-testid="ai-connection-status"
-            className={`px-3.5 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 ${
-              aiConnected
-                ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
-                : 'bg-amber-950/60 border-amber-500/40 text-amber-200'
-            }`}
-          >
-            {aiConnected ? (
-              <>
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                <span>{lang === 'ar' ? 'متصل بخدمة Gemini API' : 'Gemini API Connected'}</span>
-              </>
-            ) : (
-              <>
-                <WifiOff className="w-4 h-4 text-amber-400" />
-                <span>
-                  {lang === 'ar'
-                    ? 'غير متصل (بانتظار مفتاح GEMINI_API_KEY)'
-                    : 'Offline (GEMINI_API_KEY unset)'}
-                </span>
-              </>
+          <div className="flex items-center gap-2">
+            <div
+              data-testid="ai-connection-status"
+              data-state={statusDisplay.state}
+              className={`px-3.5 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 ${badgeStyles}`}
+            >
+              {statusDisplay.state === 'connected' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : statusDisplay.state === 'checking' ? (
+                <Loader2 className="w-4 h-4 text-slate-300 animate-spin shrink-0" />
+              ) : (
+                <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+              )}
+              <span>
+                {statusDisplay.label}
+                {statusDisplay.state === 'connected' && displayModel ? ` (${displayModel})` : ''}
+              </span>
+            </div>
+
+            {onRefreshHealth && (
+              <button
+                type="button"
+                onClick={handleManualHealthCheck}
+                disabled={checkingHealth}
+                aria-label={lang === 'ar' ? 'فحص حالة الاتصال' : 'Check AI connection'}
+                title={lang === 'ar' ? 'فحص حالة الاتصال' : 'Check AI connection'}
+                className="p-2 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 disabled:opacity-50 transition-colors"
+              >
+                <RefreshCw className={`w-4 h-4 ${checkingHealth ? 'animate-spin' : ''}`} />
+              </button>
             )}
           </div>
         </div>
@@ -170,10 +235,11 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
         </div>
       </header>
 
-      {/* Honest Service Availability Notice if Key Missing */}
-      {!aiConnected && (
+      {/* Honest Service Availability Notice ONLY when server explicitly reports missing GEMINI_API_KEY */}
+      {statusDisplay.showMissingKeyNotice && (
         <div
           role="status"
+          data-testid="ai-unconfigured-notice"
           className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700/60 text-amber-900 dark:text-amber-200 text-xs sm:text-sm flex items-start gap-3"
         >
           <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
@@ -185,8 +251,8 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
             </div>
             <p className="leading-relaxed">
               {lang === 'ar'
-                ? 'لتفعيل الإجابات العلمية الحية عبر Google Gemini API، يجب ضبط المتغير البيئي GEMINI_API_KEY في إعدادات الخادم (Secrets / Vercel Environment Variables). يعمل المساعد حالياً على فحص نطاق التخصص والالتزام بالضوابط المنهجية.'
-                : 'To enable live scholarly answers via Google Gemini API, configure GEMINI_API_KEY in server environment variables (Settings > Secrets or Vercel). Domain guardrails remain active.'}
+                ? 'لتفعيل الإجابات العلمية الحية عبر Google Gemini API، يجب ضبط المتغير البيئي GEMINI_API_KEY في إعدادات الخادم (Environment Variables في Vercel أو Secrets). يعمل المساعد حالياً على فحص نطاق التخصص والالتزام بالضوابط المنهجية.'
+                : 'To enable live scholarly answers via Google Gemini API, configure GEMINI_API_KEY in server Environment Variables (Vercel or Secrets). Domain guardrails remain active.'}
             </p>
           </div>
         </div>
@@ -281,17 +347,34 @@ export function AssistantView({ lang, health }: AssistantViewProps) {
           )}
 
           {loading && (
-            <div className="text-xs text-slate-500 dark:text-slate-400 animate-pulse">
-              {lang === 'ar' ? 'جاري البحث في المكتبة وإعداد الإجابة العلمية...' : 'Searching library and preparing response...'}
+            <div className="text-xs text-slate-500 dark:text-slate-400 animate-pulse inline-flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>
+                {lang === 'ar'
+                  ? 'جاري البحث في المكتبة وإعداد الإجابة العلمية عبر Gemini...'
+                  : 'Searching library and generating scholarly response via Gemini...'}
+              </span>
             </div>
           )}
 
           {errorBanner && (
             <div
               role="alert"
-              className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs sm:text-sm"
+              data-testid="ai-error-banner"
+              className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs sm:text-sm flex flex-wrap items-center justify-between gap-3"
             >
-              {errorBanner}
+              <span>{errorBanner}</span>
+              {lastFailedQuestion && (
+                <button
+                  type="button"
+                  onClick={() => sendMessage(lastFailedQuestion, true)}
+                  disabled={loading}
+                  className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{lang === 'ar' ? 'إعادة المحاولة' : 'Retry'}</span>
+                </button>
+              )}
             </div>
           )}
         </div>
